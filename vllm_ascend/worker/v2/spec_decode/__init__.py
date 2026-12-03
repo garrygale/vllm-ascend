@@ -44,6 +44,10 @@ def init_speculator(
 
         return AscendDSparkSpeculator(vllm_config, device)
     if speculative_config.use_domino():
+        if (vllm_config.additional_config or {}).get("native_tree_config") is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree_speculator import AscendDominoTreeSpeculator
+
+            return AscendDominoTreeSpeculator(vllm_config, device)
         from vllm_ascend.worker.v2.spec_decode.domino.speculator import (
             AscendDominoSpeculator,
         )

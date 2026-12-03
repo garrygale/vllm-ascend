@@ -270,6 +270,22 @@ class NPUModelRunner(GPUModelRunner):
         aux_layers = get_pd_dspark_aux_layer_ids(self.vllm_config)
         super().load_model(load_dummy_weights, *args, **kwargs)
         self.pd_dspark_aux_layer_ids = aux_layers
+        self.native_tree = None
+        if self.ascend_config.native_tree_config is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree_runtime import NativeTreeRuntime, TreeModelState
+
+            if self.vllm_config.parallel_config.use_sequence_parallel_moe:
+                raise ValueError("Native tree requires FlashComm1 disabled")
+            self.native_tree = NativeTreeRuntime(self, self.ascend_config.native_tree_config)
+            self.model_state = TreeModelState(self.model_state, self.native_tree)
+
+
+    def prepare_attn(self, input_batch):
+        tables, slots = super().prepare_attn(input_batch)
+        if getattr(self, "native_tree", None) is not None:
+            with torch.profiler.record_function("native_tree::prepare_target_metadata"):
+                self.native_tree.begin(input_batch, tables, slots)
+        return tables, slots
 
     def _restore_replicated_draft_target_states(self) -> None:
         """Restore target states consumed by a replicated PCP draft."""
@@ -334,10 +350,27 @@ class NPUModelRunner(GPUModelRunner):
             pcp_manager._sampling_hidden_restored = False
         self._restore_replicated_draft_target_states()
         output = super().sample_tokens(grammar_output)
+        if getattr(self, "native_tree", None) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree_commit_graph import bind_checks
+            with torch.profiler.record_function("native_tree::enqueue_output_checks"):
+                output = bind_checks(self.native_tree, output)
         if self.use_spec_pp and self.is_last_pp_rank:
             assert self.pp_handler is not None
             self.pp_handler.broadcast_drafts()
         return output
+
+    def take_draft_token_ids(self):
+        runtime = getattr(self, "native_tree", None)
+        if runtime is not None and getattr(self.speculator, "shared_tree_budget", None) is not None:
+            transfer = getattr(runtime, "shared_draft_transfer", None)
+            if transfer is None:
+                return None
+            runtime.shared_draft_transfer = None
+            proposals = transfer.get_draft_token_ids()
+            runtime.logger.debug("Native Tree shared draft counts (excluding anchors): %s",
+                                 [len(tokens) for tokens in proposals.draft_token_ids])
+            return proposals
+        return super().take_draft_token_ids()
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return apply_dspark_resident_kv_specs(
@@ -493,6 +526,11 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ):
+        if getattr(self, "native_tree", None) is not None:
+            if self.native_tree.verification_pending:
+                raise RuntimeError("Tree execute/sample must finish before reusing buffers")
+            self.native_tree.active = False
+        self.tree_graph_dummy = dummy_run
         self._cpp_execution_time_ms = None
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -550,6 +588,8 @@ class NPUModelRunner(GPUModelRunner):
             profiling_config,
             execution_start_time,
         )
+        if getattr(self, "native_tree", None) is not None and self.execute_model_state is not None:
+            self.native_tree.aux_hidden_states = self.execute_model_state.aux_hidden_states
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
@@ -624,6 +664,18 @@ class NPUModelRunner(GPUModelRunner):
                     int(batch_state.num_scheduled_tokens.max()),
                     batch_state.has_prefill,
                 )
+        # Graph dispatch runs before prepare_inputs and prepare_attn. Qualify
+        # the packed graph from scheduler/state data without a device read.
+        self.shared_tree_graph_eligible = False
+        shared_descs = getattr(self.cudagraph_manager, "shared_decode_descs", {})
+        if (batch_state is not None and not batch_state.has_prefill
+                and (len(batch_state.req_ids), batch_state.num_tokens) in shared_descs
+                and np.all(batch_state.num_computed_prefill_tokens_np > 0)):
+            drafts = scheduler_output.scheduled_spec_decode_tokens
+            self.shared_tree_graph_eligible = all(
+                int(num_tokens) == 1 + len(drafts.get(req_id, ()))
+                for req_id, num_tokens in zip(batch_state.req_ids, batch_state.num_scheduled_tokens)
+            )
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -732,7 +784,12 @@ class NPUModelRunner(GPUModelRunner):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
+        # Catlass graphs consume the original packed offsets. FIA's
+        # mixed-shape dummy row would alter the request count.
+        shared_descs = getattr(self.cudagraph_manager, "shared_decode_descs", {})
+        shared_tree_graph = batch_desc == shared_descs.get((num_reqs, num_tokens))
+        if (batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager
+                and not shared_tree_graph):
             # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,
@@ -919,8 +976,12 @@ class NPUModelRunner(GPUModelRunner):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        runtime = getattr(self, "native_tree", None)
+        if runtime is not None and runtime.active:
+            return runtime.sample(hidden_states, input_batch, grammar_output)
         if not lmhead_tp_enable():
-            return super().sample(hidden_states, input_batch, grammar_output)
+            result = super().sample(hidden_states, input_batch, grammar_output)
+            return runtime.synchronize_linear_output(result) if runtime is not None else result
 
         num_logits = input_batch.logits_indices.shape[0]
         capacity = self._lmhead_tp_max_num_logits()
@@ -1223,7 +1284,13 @@ def graph_manager_wrapper(model_runner):
         varlen_decode: bool = False,
         ubatch_runner: Any = None,  # vLLM main (#51700)
     ):
-        return ModelAclGraphManager(
+        manager = ModelAclGraphManager
+        settings = model_runner.ascend_config.native_tree_config
+        if (settings is not None and settings.attention_backend == "catlass_a2"
+                and not vllm_config.model_config.enforce_eager):
+            from vllm_ascend.worker.v2.spec_decode.tree_aclgraph import TreeAclGraphManager
+            manager = TreeAclGraphManager
+        return manager(
             vllm_config,
             device,
             cudagraph_mode,

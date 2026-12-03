@@ -396,6 +396,9 @@ class ModelWithContext(nn.Module):
     def domino_optimized_prefix(self, token_ids: torch.Tensor):
         return self.original_model.domino_optimized_prefix(token_ids)
 
+    def domino_optimized_gh(self, h: torch.Tensor):
+        return self.original_model.domino_optimized_gh(h)
+
     def domino_optimized_bias_and_gh(self, h: torch.Tensor, z_part_i: torch.Tensor):
         return self.original_model.domino_optimized_bias_and_gh(h, z_part_i)
 

@@ -29,6 +29,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
+from vllm_ascend.native_tree_config import NativeTreeConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
@@ -629,6 +630,8 @@ class AscendConfig:
     # Lambdas defer class lookup until construction, after module initialization.
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
+    native_tree_config: NativeTreeConfig | None = None
+
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     dynamic_spec_config: DynamicSpecConfig = dataclasses.field(default_factory=lambda: DynamicSpecConfig())
     # Still factory-injected: construction depends on vllm_config.
@@ -682,6 +685,10 @@ class AscendConfig:
     # multi-step downgrades are order-dependent (e.g. profiling_chunk reads
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
+        if self.native_tree_config is not None:
+            self.native_tree_config.validate_engine(vllm_config)
+        elif getattr(vllm_config.speculative_config, "tree_budget", None) is not None:
+            raise ValueError("tree_budget requires additional_config.native_tree_config")
         vc = vllm_config
         engram_config = getattr(vc, "engram_config", None)
         if (

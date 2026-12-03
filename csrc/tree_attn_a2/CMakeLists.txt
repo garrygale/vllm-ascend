@@ -1,0 +1,15 @@
+# Configure inside the user's Catlass checkout, like the supplied example.
+set_source_files_properties(fai.cpp launch.cpp PROPERTIES LANGUAGE ASC)
+catlass_example_add_executable(tree_attn_a2_example mix fai.cpp)
+add_library(tree_attn_a2 SHARED launch.cpp)
+# Reuse the checkout's ASC architecture/link flags instead of hardcoding a CANN ABI.
+foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES LINK_DIRECTORIES)
+    get_target_property(value tree_attn_a2_example ${prop})
+    if(value)
+        set_property(TARGET tree_attn_a2 PROPERTY ${prop} "${value}")
+    endif()
+endforeach()
+set_target_properties(tree_attn_a2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(tree_attn_a2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(tree_attn_a2 PRIVATE m)
+install(TARGETS tree_attn_a2 LIBRARY DESTINATION lib COMPONENT tree_attn_a2)

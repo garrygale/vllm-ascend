@@ -36,6 +36,9 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Existing torch_npu task queue setting; Catlass raw ACL graph launches
+    # require explicit 0 before torch_npu initialization. Not sensitive.
+    "TASK_QUEUE_ENABLE": lambda: os.getenv("TASK_QUEUE_ENABLE", "1"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

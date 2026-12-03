@@ -475,6 +475,18 @@ class NPUPlatform(Platform):
                         has_topk = True
 
     @classmethod
+    def validate_request(cls, processed_inputs, params) -> None:
+        ascend_config = get_ascend_config()
+        tree_config = ascend_config.native_tree_config
+        if tree_config is not None:
+            from vllm.exceptions import VLLMValidationError
+
+            try:
+                tree_config.validate_request(processed_inputs, params)
+            except ValueError as exc:
+                raise VLLMValidationError(str(exc)) from exc
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -27,6 +28,32 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
 )
 
 
+logger = init_logger(__name__)
+
+
+def _ensure_ascend_domino_registration(draft_config) -> None:
+    """Recover the built-in Domino mapping in source-only deployments."""
+    architectures = draft_config.hf_config.architectures
+    if not architectures or not any(
+        arch in ("Qwen3DominoModel", "DominoDraftModel") for arch in architectures
+    ):
+        return
+
+    from vllm.model_executor.models.qwen3_domino import Qwen3DominoForCausalLM
+
+    registry = draft_config.registry
+    model_cls, architecture = registry.resolve_model_cls(
+        architectures, model_config=draft_config
+    )
+    if model_cls is Qwen3DominoForCausalLM:
+        registry.register_model(
+            architecture, "vllm_ascend.models.qwen3_domino:AscendQwen3DominoForCausalLM"
+        )
+        logger.info(
+            "Registered Ascend Domino draft for %s before model loading", architecture
+        )
+
+
 class AscendDominoSpeculator(DominoSpeculator):
     """Ascend wrapper for the domino speculator.
 
@@ -42,6 +69,9 @@ class AscendDominoSpeculator(DominoSpeculator):
     _speculator_name = "Domino"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None and speculative_config.draft_model_config is not None
+        _ensure_ascend_domino_registration(speculative_config.draft_model_config)
         super().__init__(vllm_config, device)
         self.input_batch: InputBatch | None = None
         self.attn_architecture: str | None = None

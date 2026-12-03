@@ -178,6 +178,12 @@ class AscendQwen3DominoForCausalLM(Qwen3DominoForCausalLM):
             )
         return h
 
+    def domino_optimized_gh(self, h: torch.Tensor) -> torch.Tensor:
+        """Compute recurrent gates for a position with no logit correction."""
+        self._ensure_domino_triton_gru()
+        # Keep the same matmul shape as the correction path.
+        return F.linear(h[0], self._domino_w_sh)[:, self.model.emb_dim:]
+
     def domino_optimized_bias_and_gh(
         self,
         h: torch.Tensor,

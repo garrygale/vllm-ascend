@@ -76,6 +76,36 @@ SWA_INT_MAX = 2147483647
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
 _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
+_FIA_TND_MAX_DECODE_QUERIES = 16
+
+
+def _fia_decode_threshold(vllm_config: VllmConfig) -> int:
+    spec = vllm_config.speculative_config
+    threshold = 1 + spec.num_speculative_tokens if spec is not None else 1
+    if threshold <= _FIA_TND_MAX_DECODE_QUERIES:
+        return threshold
+
+    # Catlass owns target tree verification through NativeTreeRuntime. The
+    # per-request tree capacity still sizes runner/cache buffers, but it must
+    # not become the query limit of the separate FIA path. Domino's draft
+    # backbone uses its own block_size queries per request.
+    tree_config = vllm_config.additional_config.get("native_tree_config") or {}
+    max_tree_queries = 64 if (
+        vllm_config.scheduler_config.max_num_seqs == 1
+        and tree_config.get("shared_tree_budget") is None
+    ) else 32
+    if (
+        tree_config.get("attention_backend") == "catlass_a2"
+        and vllm_config.use_v2_model_runner
+        and spec.use_domino()
+        and getattr(spec, "tree_budget", None) == threshold
+        and threshold <= max_tree_queries
+    ):
+        return _FIA_TND_MAX_DECODE_QUERIES
+    raise AssertionError(
+        f"decode_threshold exceeded npu_fused_infer_attention_score TND layout's "
+        f"limit of {_FIA_TND_MAX_DECODE_QUERIES}, got {threshold}"
+    )
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
@@ -271,15 +301,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         )
 
         self.speculative_config = vllm_config.speculative_config
-        self.decode_threshold = 1
-        if self.speculative_config:
-            spec_token_num = self.speculative_config.num_speculative_tokens
-            self.decode_threshold += spec_token_num
-            assert self.decode_threshold <= 16, (
-                f"decode_threshold exceeded \
-                npu_fused_infer_attention_score TND layout's limit of 16, \
-                got {self.decode_threshold}"
-            )
+        self.decode_threshold = _fia_decode_threshold(vllm_config)
 
         self.reorder_batch_threshold = self.decode_threshold
 
@@ -1410,6 +1432,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+
+        tree = getattr(attn_metadata, "native_tree", None)
+        if tree is not None:
+            runtime, group_id = tree
+            return runtime.attention(group_id, self, query, key, value, kv_cache, output)
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still

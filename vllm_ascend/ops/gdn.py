@@ -404,6 +404,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, dict)
         attn_metadata = attn_metadata[self.prefix]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+        tree = getattr(attn_metadata, "native_tree", None)
+        if tree is not None:
+            runtime, group_id = tree
+            runtime.gdn(group_id, self, mixed_qkv, b, a, core_attn_out)
+            return
         spec_sequence_masks = attn_metadata.spec_sequence_masks
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
