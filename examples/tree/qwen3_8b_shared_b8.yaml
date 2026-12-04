@@ -1,0 +1,38 @@
+# Qwen3-8B BF16, Ascend A2, native V2 Domino Tree.
+model: /data/weights/qwen3-8b
+served-model-name: qwen3
+port: 8009
+dtype: bfloat16
+tensor-parallel-size: 1
+data-parallel-size: 1
+max-model-len: 16384
+max-num-seqs: 4
+block-size: 128
+gpu-memory-utilization: 0.8
+no-enable-prefix-caching: true
+no-async-scheduling: true
+mamba-cache-mode: none
+enforce-eager: false
+compilation-config:
+  mode: 0
+  cudagraph_mode: FULL_DECODE_ONLY
+  cudagraph_capture_sizes: [8, 16, 24, 32]
+  max_cudagraph_capture_size: 32
+speculative-config:
+  method: domino
+  model: /data/weights/weights/qwen3_8B/minidraft-1e-700k
+  enforce_eager: false
+  draft_sample_method: greedy
+  tree_budget: 32
+additional-config:
+  enable_kv_nz: false
+  native_tree_config:
+    candidate_width: 20
+    batched_candidate_selection: true
+    attention_backend: catlass_a2
+    # Set to the validated library on the inference host.
+    catlass_library: /home/h00961868/vllm30/operator-src/catlass-verify-e3b7d22fe/build/examples/tree_attn_a2_bridge/libtree_attn_a2.so
+    catlass_kv_splits: 1
+    shared_tree_budget: 32
+    shared_tree_budget_per_request: 8
+    fused_shared_tree_builder: true

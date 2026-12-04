@@ -32,8 +32,6 @@ def load(name, path):
 
 layout_module = load("top20_layout", "worker/v2/spec_decode/tree_layout.py")
 Layout, RequestTrees = layout_module.NativeTreeLayout, layout_module.RequestTrees
-prune = load("top20_pruning", "worker/v2/spec_decode/tree_proposals.py").prune_tree
-select = load("top20_candidates", "worker/v2/spec_decode/tree_proposals.py").prune_candidates
 Config = load("top20_config", "native_tree_config.py").NativeTreeConfig
 
 
@@ -116,7 +114,7 @@ def sampler_class(torch_api=None):
                          argsort=lambda x, dim=-1, descending=False, stable=False: tensor(np.argsort(-x if descending else x, axis=dim, kind="stable")),
                          cat=lambda xs, dim=0: tensor(np.concatenate(xs, axis=dim))),
                AscendDominoSpeculator=Parent, CUDAGraphMode=NS(NONE="NONE"), NativeTreeLayout=Layout,
-               RequestTrees=RequestTrees, prune_tree=prune, prune_candidates=select,
+               RequestTrees=RequestTrees,
                build_position_tree=load("position_pruning", "worker/v2/spec_decode/tree_proposals.py").build_position_tree)
     exec(compile(source, "<native Top20 speculator>", "exec"), env)
     return env["AscendDominoTreeSpeculator"]
@@ -133,7 +131,6 @@ def make_sampler(budget=16, depth=7, width=20):
     ids = np.zeros(2 * depth, dtype=int)
     ids[[0, depth]] = [3, 19]
     obj.input_buffers = NS(input_ids=tensor(ids))
-    obj.correction_warmup_len = 0
     obj.model = Model()
     obj.draft_tokens = tensor(np.zeros((2, budget - 1), dtype=int))
     obj.request_trees = RequestTrees()
@@ -144,21 +141,16 @@ def make_sampler(budget=16, depth=7, width=20):
     return obj, hidden
 
 
-def oracle(model, hidden, anchor, width, budget, warmup=()):
+def oracle(model, hidden, anchor, width, budget):
     # Independent greedy-chain distributions, then eager expansion of every
     # child of each best-first prefix (production uses lazy siblings).
-    state = model.domino_gru_forward(model.embed_tokens(tensor([[*warmup, anchor]])))[1]
+    state = model.domino_gru_forward(model.embed_tokens(tensor([[anchor]])))[1]
     rows = []
     for position, h in enumerate(hidden):
         pure = position < int(getattr(model, "pure_draft_prefix_len", 0))
-        if model.shared_emb_readout:
-            emb = model.head_emb(h[None])
-            if not pure: emb = emb + model.correction_emb(state[0])
-            logits = model.emb_logits(emb)[0]
-        else:
-            logits = model.compute_draft_logits(h[None])[0]
-            if not pure:
-                logits = logits + model.correction_bias(tensor(np.concatenate((h, state[0, 0]))[None]))[0]
+        logits = model.compute_draft_logits(h[None])[0]
+        if not pure:
+            logits = logits + model.correction_bias(tensor(np.concatenate((h, state[0, 0]))[None]))[0]
         order = np.argsort(-np.asarray(logits), kind="stable")[:width]
         norm = math.log(sum(math.exp(float(x)) for x in logits[order]))
         rows.append([(int(i), float(logits[i]) - norm) for i in order])
@@ -183,32 +175,17 @@ def oracle(model, hidden, anchor, width, budget, warmup=()):
 
 class Top20Tests(unittest.TestCase):
     def test_pure_prefix_matches_single_chain_position_oracle(self):
-        class SharedModel(Model):
-            shared_emb_readout = True
-            def head_emb(self, hidden): return hidden
-            def correction_emb(self, state): return state * .5
-            def emb_logits(self, emb): return self.compute_draft_logits(emb)
-
-        for model_type in (Model, SharedModel):
-            for prefix_len in (0, 1, 3, 7):
-                for warmup in ((), (5, 11)):
-                    with self.subTest(shared=model_type is SharedModel,
-                                      prefix_len=prefix_len, warmup=warmup):
-                        obj, hidden = make_sampler(budget=141)
-                        # Distinct per-depth logits avoid accidental equal-score
-                        # path permutations caused by linearly spaced fixtures.
-                        hidden = tensor(np.random.default_rng(27).normal(size=(14, 2)))
-                        obj.model = model_type()
-                        obj.model.pure_draft_prefix_len = prefix_len
-                        obj.correction_warmup_len = len(warmup)
-                        obj._warmup_seed_ids = tensor([warmup, warmup], dtype=int)
-                        obj._sample_sequential(2, hidden)
-                        for row, req_id in enumerate(("a", "b")):
-                            expected, layout = oracle(
-                                obj.model, hidden.reshape(2, 7, 2)[row],
-                                (3, 19)[row], 20, 141, warmup)
-                            self.assertEqual(obj.draft_tokens[row].tolist(), expected)
-                            self.assertEqual(obj.request_trees.get(req_id, 140), layout)
+        for prefix_len in (0, 1, 3, 7):
+            with self.subTest(prefix_len=prefix_len):
+                obj, _ = make_sampler(budget=141)
+                hidden = tensor(np.random.default_rng(27).normal(size=(14, 2)))
+                obj.model.pure_draft_prefix_len = prefix_len
+                obj._sample_sequential(2, hidden)
+                for row, req_id in enumerate(("a", "b")):
+                    expected, layout = oracle(obj.model, hidden.reshape(2, 7, 2)[row],
+                                              (3, 19)[row], 20, 141)
+                    self.assertEqual(obj.draft_tokens[row].tolist(), expected)
+                    self.assertEqual(obj.request_trees.get(req_id, 140), layout)
 
     def test_pure_prefix_does_not_invoke_correction_head(self):
         obj, hidden = make_sampler()
@@ -242,14 +219,6 @@ class Top20Tests(unittest.TestCase):
                     tree = obj.request_trees.get("a", 140)
                     self.assertEqual(len(tree.parents), 140)
                     self.assertGreater(tree.depths.count(2), 20)  # Cartesian combinations, not a beam
-
-    def test_global_frontier_uses_path_scores_and_full_vocab_normalizer(self):
-        chosen, scores = select([-.1, -10], [[1, 2], [3, 4]],
-                                [[0., -1.], [5., 4.]], [2., 6.], width=2)
-        self.assertEqual(chosen, [0, 1])
-        self.assertAlmostEqual(scores[0], -2.1)
-        with self.assertRaises(ValueError):
-            select([0], [[1]], [[float("nan")]], [0], width=1)
 
     def test_capture_entry_only_updates_persistent_backbone_output(self):
         obj, hidden = make_sampler()
@@ -368,16 +337,6 @@ class Top20Tests(unittest.TestCase):
         with self.assertRaises(ValueError): trees.get("b", 1)
         self.assertEqual(trees.get("missing-prefill", 0), Layout((), ()))
         with self.assertRaises(ValueError): trees.get("c", 4)
-
-    def test_equal_probability_pruning_keeps_ancestors(self):
-        tree = {"width": 1, "anchor_token_id": 0, "levels": []}
-        for depth in range(1, 5):
-            tree["levels"].append(dict(depth=depth, parent_node_ids=[depth - 1],
-                node_ids=[depth], candidate_token_ids=[[depth]], candidate_logits=[[0]],
-                parent_logsumexp=[0], selected_candidate_indices=[0], selected_path_logprobs=[0]))
-        for budget in range(1, 6):
-            nodes = prune(tree, budget)["nodes"]
-            self.assertEqual([n["token_id"] for n in nodes], list(range(budget)))
 
     def test_budget_validation_is_independent_of_backbone_depth(self):
         base = NS(additional_config={}, use_v2_model_runner=True,
@@ -660,26 +619,6 @@ class SingleChainTests(unittest.TestCase):
         np.testing.assert_array_equal(packed[:, 0, :, 0], [[7, 11, 9], [2, 8, 9]])
         np.testing.assert_array_equal(packed[:, 0, :, 1], [[5, 5, 3], [5, 5, 5]])
         np.testing.assert_array_equal(packed[:, 1, :, 0], [[8, 9, 10], [8, 9, 10]])
-
-    def test_builder_matches_original_position_tree(self):
-        original = Path(__file__).resolve().parents[5] / "scripts/dynamic_top20.py"
-        if not original.is_file():
-            self.skipTest("External original experiment script not installed")
-        spec = importlib.util.spec_from_file_location("original_position_tree", original)
-        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-        obj, _ = make_sampler(); build = obj._sample_sequential.__globals__["build_position_tree"]
-        rng = np.random.default_rng(16)
-        for tied in (False, True):
-            values = np.zeros((7, 20)) if tied else np.sort(rng.normal(size=(7, 20)), axis=-1)[:, ::-1]
-            norms = np.log(np.exp(values).sum(axis=-1)) + 1
-            ids = [list(range(i * 20, (i + 1) * 20)) for i in range(7)]
-            levels = [[[t, float(v), float(n)] for t, v in zip(row, vs)] for row, vs, n in zip(ids, values, norms)]
-            for budget in (2, 8, 16, 32, 141):
-                expected = mod.build_tree_from_logprobs(ids, (values - norms[:, None]).tolist(), budget)
-                actual = build(levels, budget)
-                self.assertEqual([n['token_id'] for n in actual], expected['token_ids'][1:])
-                self.assertEqual([n['parent_id'] for n in actual], expected['parent_indices'][1:])
-                self.assertEqual([n['depth'] for n in actual], expected['depths'][1:])
 
     def test_device_graph_entry_and_replay_do_not_sample_twice(self):
         obj, hidden = make_sampler()

@@ -114,6 +114,14 @@ class SharedTargetGraphTests(unittest.TestCase):
                 self.assertEqual(manager.dispatch(requests, tokens + 1, None, 0, max(lengths)).cg_mode, "NONE")
                 self.assertIs(manager.run_fullgraph(desc), desc)
         self.assertEqual(replay_args[1:], [(8, 1), (16, 2), (24, 3), (32, 4)])
+        options["shared_tree_extra_graph_shapes"] = [[3, 23]]
+        manager.compilation_config.cudagraph_capture_sizes.append(23)
+        manager._init_candidates()
+        self.assertIn((3, 23), manager.shared_decode_descs)
+        options.clear()
+        options["shared_tree_budget"] = 16
+        manager._init_candidates()
+        self.assertEqual(list(manager.shared_decode_descs), [(4, 16)])
         options.clear()
         manager._init_candidates()
         self.assertFalse(manager.shared_decode_descs)

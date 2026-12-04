@@ -76,7 +76,7 @@ class CatlassTreeAttention:
             self._launch = self.lib.tree_a2_launch_wide if wide else self.lib.tree_a2_launch
         except AttributeError as exc:
             raise RuntimeError(
-                "Catlass B64 requires the widened library. Rebuild with scripts/build_tree_attn_a2.sh."
+                "Catlass B64 requires the widened library. Rebuild with tools/build_tree_attn_a2.sh."
             ) from exc
         self.max_queries = max_queries
         self._tiling.argtypes = [ptr, u32, i64, i64, u32]
@@ -306,7 +306,7 @@ class CatlassBatchTreeAttention(CatlassTreeAttention):
     def __init__(self, library, device, max_requests, max_model_len, graph_mode=False):
         super().__init__(library, device, graph_mode=graph_mode, max_model_len=max_model_len)
         if not hasattr(self.lib, 'tree_a2_batch_abi'):
-            raise RuntimeError('Catlass batch ABI missing: rebuild with scripts/build_tree_attn_a2.sh')
+            raise RuntimeError('Catlass batch ABI missing: rebuild with tools/build_tree_attn_a2.sh')
         self.lib.tree_a2_batch_abi.restype = ctypes.c_uint32
         if self.lib.tree_a2_batch_abi() != 1:
             raise RuntimeError('Unsupported Catlass batch ABI')
@@ -443,7 +443,7 @@ class CatlassSplitKVAttention(CatlassBatchTreeAttention):
             raise ValueError("Catlass Split-KV requires TASK_QUEUE_ENABLE=0")
         ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
         if not hasattr(self.lib, "tree_a2_combine2") or not hasattr(self.lib, "tree_a2_slice_tiling"):
-            raise RuntimeError("Rebuild the Catlass bridge with scripts/build_tree_attn_a2.sh for Split-KV")
+            raise RuntimeError("Rebuild the Catlass bridge with tools/build_tree_attn_a2.sh for Split-KV")
         self.lib.tree_a2_slice_tiling.argtypes = [ptr, u32, u32, ptr, ptr, u32, u32]
         self.lib.tree_a2_slice_tiling.restype = ctypes.c_int
         self.lib.tree_a2_combine2.argtypes = [ptr] * 6 + [u32, u32]

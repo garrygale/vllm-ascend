@@ -22,7 +22,6 @@ class AscendDominoTreeSpeculator(AscendDominoSpeculator):
         self.candidate_width = options.get("candidate_width", 20)
         self.batched_candidate_selection = options.get("batched_candidate_selection", False)
         self._device_tree = options.get("attention_backend") == "catlass_a2"
-        self.correction_warmup_len = 0
         self.tree_depth = self.draft_model_config.hf_config.block_size
         self.num_query_per_req = self.tree_depth
         # A persistent output bridges native graph replay and Python pruning.
@@ -169,11 +168,7 @@ class AscendDominoTreeSpeculator(AscendDominoSpeculator):
                         # Checked together with native token output, without a new sync.
                         with torch.profiler.record_function("native_tree::publish_proposals"):
                             for row in range(input_batch.num_reqs):
-                                # Unscheduled requests must survive later proposals overwriting batch rows.
-                                meta = self._tree_metadata[row]
-                                if self.max_num_reqs > 1:
-                                    meta = meta.clone()
-                                layout = self._device_layout_type(meta)
+                                layout = self._device_layout_type(self._tree_metadata[row])
                                 self.request_trees.publish_device(
                                     int(input_batch.idx_mapping_np[row]), input_batch.req_ids[row], layout)
                         if not self._proposal_logged:
@@ -217,27 +212,22 @@ class AscendDominoTreeSpeculator(AscendDominoSpeculator):
             return
         depth, width = self.tree_depth, self.candidate_width
         prefix = int(getattr(self.model, "pure_draft_prefix_len", 0))
-        shared = bool(getattr(self.model, "shared_emb_readout", False))
-        optimized = hasattr(self.model, "domino_optimized_prefix") and not shared
+        optimized = hasattr(self.model, "domino_optimized_prefix")
         if getattr(self, "_device_tree", False) and not optimized:
             raise ValueError("NPU tree graph requires native optimized GRU")
         hidden = head_hidden[self.sample_indices[:num_reqs * depth]].reshape(num_reqs, depth, -1)
         batched = getattr(self, "batched_candidate_selection", False)
         if batched:
-            if not optimized or not self._device_tree:
-                raise ValueError("Batched candidate selection requires the native optimized Domino GRU")
             # Lay out the LM head output by position so each contiguous slice
             # can hold its corrected logits without copying the vocabulary.
             flat = hidden.transpose(0, 1).reshape(-1, hidden.shape[-1])
             base = self.model.compute_draft_logits(flat).contiguous().reshape(depth, num_reqs, -1)
         else:
             flat = hidden.reshape(-1, hidden.shape[-1])
-            base = self.model.head_emb(flat) if shared else self.model.compute_draft_logits(flat)
+            base = self.model.compute_draft_logits(flat)
             base = base.reshape(num_reqs, depth, -1).transpose(0, 1)
         anchors = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
         seeds = anchors[:, None]
-        if self.correction_warmup_len:
-            seeds = torch.cat((self._warmup_seed_ids[:num_reqs], seeds), dim=1)
         if optimized:
             state = self.model.domino_optimized_prefix(seeds)
             z = self.model.domino_z_part(hidden).transpose(0, 1).contiguous()
@@ -248,12 +238,7 @@ class AscendDominoTreeSpeculator(AscendDominoSpeculator):
         recurrent_ids = []
         for position in range(depth):
             gh = None
-            if shared:
-                emb = base[position]
-                if position >= prefix:
-                    emb = emb + self.model.correction_emb(state[0])
-                logits = self.model.emb_logits(emb)
-            elif position < prefix:
+            if position < prefix:
                 logits = base[position]
                 if optimized and getattr(self, "_device_tree", False) and position + 1 < depth:
                     gh = self.model.domino_optimized_gh(state)

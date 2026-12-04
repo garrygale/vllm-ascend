@@ -72,23 +72,22 @@ class NativeTreeRuntime:
         self.catlass_batch = None
         self.catlass = None
         if getattr(settings, "attention_backend", "reference") == "catlass_a2":
-            from vllm_ascend.worker.v2.spec_decode.tree_catlass import CatlassTreeAttention
+            from vllm_ascend.worker.v2.spec_decode.tree_catlass import (
+                CatlassBatchTreeAttention,
+                CatlassSingleSplitKVAttention,
+                CatlassSplitKVAttention,
+                CatlassTreeAttention,
+            )
 
+            split_kv = getattr(settings, "catlass_kv_splits", 1) == 2
             width = runner.num_speculative_steps + 1
             wide_tree = {"max_queries": width} if width > 32 else {}
-            backend = CatlassTreeAttention
-            if getattr(settings, "catlass_kv_splits", 1) == 2:
-                from vllm_ascend.worker.v2.spec_decode.tree_catlass import CatlassSingleSplitKVAttention
-                backend = CatlassSingleSplitKVAttention
+            backend = CatlassSingleSplitKVAttention if split_kv else CatlassTreeAttention
             self.catlass = backend(settings.catlass_library, runner.device,
                 graph_mode=self.graph_mode, max_model_len=runner.max_model_len, **wide_tree)
             max_requests = runner.vllm_config.scheduler_config.max_num_seqs
             if max_requests > 1:
-                from vllm_ascend.worker.v2.spec_decode.tree_catlass import CatlassBatchTreeAttention
-                backend = CatlassBatchTreeAttention
-                if getattr(settings, "catlass_kv_splits", 1) == 2:
-                    from vllm_ascend.worker.v2.spec_decode.tree_catlass import CatlassSplitKVAttention
-                    backend = CatlassSplitKVAttention
+                backend = CatlassSplitKVAttention if split_kv else CatlassBatchTreeAttention
                 self.catlass_batch = backend(settings.catlass_library, runner.device,
                     max_requests, runner.max_model_len, graph_mode=self.graph_mode)
                 self.logger.info("Native tree Catlass anybs: %s", backend.__name__)
@@ -506,21 +505,10 @@ class NativeTreeRuntime:
                     feature[start:start + len(paths[row])].copy_(selected)
                 selected_ids = torch.index_select(batch.input_ids, 0, indices)
                 batch.input_ids[start:start + len(paths[row])].copy_(selected_ids)
-            spec = self.runner.speculator
-            # The warmup ring consumes accepted previous drafts in linear order.
-            if getattr(spec, "_warmup_last_drafts", None) is not None:
-                state_index = batch.idx_mapping[row].long()
-                accepted_tokens = outputs[row][:len(paths[row]) - 1]
-                if accepted_tokens:
-                    spec._warmup_last_drafts[state_index, :len(accepted_tokens)] = torch.tensor(
-                        accepted_tokens, device=hidden.device)
         batch.positions.copy_(self.linear_positions)
         self.verification_pending = False
         self.attention_commits.clear()
         self.gdn_commits.clear()
-        self.logger.info("Native tree verify: accepted=%s scheduled=%s",
-                         [max(0, n - 1) for n in sampled],
-                         [len(item[3].parents) for item in self.rows])
         device = hidden.device
         result = SamplerOutput(
             sampled_token_ids=torch.tensor(outputs, device=device, dtype=torch.int32),

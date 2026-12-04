@@ -1,75 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared, dependency-free tree pruning for the worker and experiment driver."""
+"""Reference position tree built from frozen Domino candidates."""
 
 import heapq
 import math
-from collections import Counter
-
-
-def prune_tree(tree, budget):
-    """Select highest product-score nodes from the per-depth retained candidate pool.
-
-    Budget includes anchor. All scores use original full-vocabulary normalizers;
-    probability mass is never renormalized after either pruning operation.
-    """
-    if type(budget) is not int or budget < 1:
-        raise ValueError("budget must be a positive integer including anchor")
-    width = tree["width"]
-    nodes = [{"id": 0, "parent_id": -1, "token_id": tree["anchor_token_id"],
-              "depth": 0, "score": 0.0, "source_id": 0}]
-    by_id = {0: nodes[0]}
-    for level in tree["levels"]:
-        for node_id, flat, stored_score in zip(
-            level["node_ids"], level["selected_candidate_indices"], level["selected_path_logprobs"], strict=True,
-        ):
-            parent_slot, child_slot = divmod(flat, width)
-            parent = by_id[level["parent_node_ids"][parent_slot]]
-            token = level["candidate_token_ids"][parent_slot][child_slot]
-            score = (parent["score"] + level["candidate_logits"][parent_slot][child_slot]
-                     - level["parent_logsumexp"][parent_slot])
-            if (not math.isfinite(score) or score > parent["score"] + 1e-5
-                    or not math.isclose(score, stored_score, abs_tol=1e-5, rel_tol=1e-5)):
-                raise ValueError("Invalid full-vocabulary cumulative log probability")
-            if node_id in by_id or level["depth"] != parent["depth"] + 1:
-                raise ValueError("Invalid tree IDs or depth")
-            node = {"id": node_id, "parent_id": parent["id"], "token_id": token,
-                    "depth": level["depth"], "score": min(score, parent["score"]), "source_id": node_id}
-            by_id[node_id] = node
-            nodes.append(node)
-    selected = [nodes[0]] + sorted(nodes[1:], key=lambda n: (-n["score"], n["depth"], n["id"]))[:budget - 1]
-    selected.sort(key=lambda n: (n["depth"], n["id"]))
-    mapping = {n["id"]: i for i, n in enumerate(selected)}
-    result = []
-    for i, node in enumerate(selected):
-        parent = mapping[node["parent_id"]] if i else -1
-        result.append({**node, "id": i, "parent_id": parent})
-    return {
-        "budget": budget, "budget_includes_anchor": True, "candidate_node_count": len(nodes),
-        "selected_count": len(result), "selected_draft_count": len(result) - 1,
-        "saturated": budget > len(nodes), "nodes": result,
-        "nodes_by_depth": dict(sorted(Counter(n["depth"] for n in result).items())),
-        "rule": f"product_on_retained_tree{width}", "true_target_optimality_claimed": False,
-    }
-
-
-# prune_candidates: Copyright (c) 2025 sgl-project, MIT.
-# See TREE_PROPOSALS_LICENSE.
-def prune_candidates(parent_scores, token_ids, logits, logsumexp, width=8):
-    """Select flattened proposals using full-vocabulary cumulative log-p.
-
-    Ties within the candidate set use parent slot, then token ID.
-    """
-    candidates = []
-    for parent, (ids, values, normalizer) in enumerate(zip(token_ids, logits, logsumexp)):
-        for child, (token, value) in enumerate(zip(ids, values)):
-            score = parent_scores[parent] + value - normalizer
-            if not math.isfinite(score):
-                raise ValueError("Non-finite tree proposal score")
-            candidates.append((score, parent, token, parent * width + child))
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
-    selected = candidates[:width]
-    return [item[3] for item in selected], [item[0] for item in selected]
-
 
 
 def build_position_tree(levels, budget):

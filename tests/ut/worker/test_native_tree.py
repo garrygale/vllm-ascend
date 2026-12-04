@@ -26,16 +26,24 @@ Layout = load("native_layout_test", "worker/v2/spec_decode/tree_layout.py").Nati
 Config = load("native_config_test", "native_tree_config.py").NativeTreeConfig
 
 
+def example_tree(nodes, branch):
+    parents = tuple(node // branch - 1 for node in range(nodes))
+    depths = []
+    for parent in parents:
+        depths.append(1 if parent == -1 else depths[parent] + 1)
+    return Layout(parents, tuple(depths))
+
+
 class TopologyTests(unittest.TestCase):
     def test_bfs_siblings_share_depth_but_not_position(self):
-        tree = Layout.breadth_first(6, 2)
+        tree = example_tree(6, 2)
         self.assertEqual(tree.parents, (-1, -1, 0, 0, 1, 1))
         self.assertEqual(tree.depths, (1, 1, 2, 2, 2, 2))
         self.assertEqual(tree.path(4), (0, 2, 5))
 
     def test_every_scheduler_prefix_is_ancestor_closed(self):
         for branch in (1, 2, 3, 8):
-            tree = Layout.breadth_first(31, branch)
+            tree = example_tree(31, branch)
             for count in range(32):
                 truncated = tree.truncate(count)
                 self.assertEqual(len(truncated.visible()), count + 1)
@@ -43,19 +51,19 @@ class TopologyTests(unittest.TestCase):
                     self.assertLess(max(truncated.path(node)), count + 1)
 
     def test_mask_excludes_sibling_and_descendant(self):
-        mask = Layout.breadth_first(6, 2).visible()
+        mask = example_tree(6, 2).visible()
         self.assertEqual([i for i, x in enumerate(mask[5]) if x], [0, 2, 5])
         self.assertFalse(mask[2][5])
 
     def test_parent_logits_select_noncontiguous_path(self):
-        tree = Layout.breadth_first(6, 2)
-        accepted, bonus, terminal = tree.greedy_walk(
+        tree = example_tree(6, 2)
+        accepted, bonus, terminal = tree.walk(
             [10, 20, 30, 40, 50, 60], [20, 999, 50, 1, 2, 77, 3])
         self.assertEqual((accepted, bonus, terminal), ((1, 4), 77, 4))
 
     def test_root_miss_does_not_accept_a_matching_descendant(self):
-        tree = Layout.breadth_first(6, 2)
-        self.assertEqual(tree.greedy_walk([10, 20, 30, 40, 50, 60],
+        tree = example_tree(6, 2)
+        self.assertEqual(tree.walk([10, 20, 30, 40, 50, 60],
                                           [50] * 7), ((), 50, -1))
 
     def test_invalid_parent_depth_and_scheduled_count_fail(self):
@@ -63,7 +71,7 @@ class TopologyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Layout(parents, depths)
         with self.assertRaises(ValueError):
-            Layout.breadth_first(4, 2).truncate(5)
+            example_tree(4, 2).truncate(5)
 
     def test_request_constraints_fail_before_sampling(self):
         params = NS(temperature=0)
@@ -201,7 +209,7 @@ class LifecycleTests(unittest.TestCase):
         exec(compile(source, "<tree runtime>", "exec"), env)
         runtime = object.__new__(env["NativeTreeRuntime"])
         runtime.catlass = None
-        tree = Layout.breadth_first(6, 2)
+        tree = example_tree(6, 2)
         runtime.rows = [(0, 7, 4, tree)]
         runtime.linear_positions = tensor(range(4, 11))
         runtime.logger = NS(info=lambda *a: None)
@@ -221,8 +229,7 @@ class LifecycleTests(unittest.TestCase):
         logits[np.arange(7), [10, 99, 60, 1, 2, 77, 3]] = 1
         runtime.runner = NS(num_speculative_steps=6,
             sampler=NS(sample=lambda *a, **kw: (tensor([20, 99, 50, 1, 2, 77, 3]), None)),
-            model=NS(compute_logits=lambda x: tensor(logits)),
-                            speculator=NS(_warmup_last_drafts=tensor(np.zeros((1, 6), dtype=int))))
+            model=NS(compute_logits=lambda x: tensor(logits)))
         # Native sampler chooses a different branch from argmax; commit must follow the draw.
         batch = NS(num_tokens=7, expanded_idx_mapping=tensor([0] * 7), idx_mapping_np=np.array([0]), input_ids=tensor([9, 10, 20, 30, 40, 50, 60]),
                    logits_indices=tensor(range(7)), cu_num_logits_np=[0, 7],
@@ -261,7 +268,7 @@ class TensorParityTests(unittest.TestCase):
         context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
         torch.manual_seed(17)
-        self.tree = Layout.breadth_first(6, 2)
+        self.tree = example_tree(6, 2)
         self.nodes = [{"id": 0, "parent_id": -1, "token_id": 1}]
         self.nodes += [{"id": i + 1, "parent_id": p + 1, "token_id": i + 2}
                        for i, p in enumerate(self.tree.parents)]

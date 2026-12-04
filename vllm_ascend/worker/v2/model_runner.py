@@ -366,10 +366,7 @@ class NPUModelRunner(GPUModelRunner):
             if transfer is None:
                 return None
             runtime.shared_draft_transfer = None
-            proposals = transfer.get_draft_token_ids()
-            runtime.logger.debug("Native Tree shared draft counts (excluding anchors): %s",
-                                 [len(tokens) for tokens in proposals.draft_token_ids])
-            return proposals
+            return transfer.get_draft_token_ids()
         return super().take_draft_token_ids()
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:

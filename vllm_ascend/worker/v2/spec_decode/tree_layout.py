@@ -19,19 +19,6 @@ class NativeTreeLayout:
             if depth != expected:
                 raise ValueError("Tree depth does not match parent")
 
-    @classmethod
-    def breadth_first(cls, nodes, branch):
-        if type(nodes) is not int or nodes < 1:
-            raise ValueError("Native tree needs at least one draft node")
-        if type(branch) is not int or branch < 1:
-            raise ValueError("tree branch must be a positive integer")
-        parents, depths = [], []
-        for node in range(nodes):
-            parent = node // branch - 1
-            parents.append(parent)
-            depths.append(1 if parent == -1 else depths[parent] + 1)
-        return cls(tuple(parents), tuple(depths))
-
     def truncate(self, count):
         if not 0 <= count <= len(self.parents):
             raise ValueError("Scheduled tree count exceeds proposal")
@@ -70,10 +57,6 @@ class NativeTreeLayout:
             terminal = child
 
 
-    def greedy_walk(self, tokens, predictions):
-        return self.walk(tokens, predictions)
-
-
 class RequestTrees:
     """Worker-local sidecar keyed by request identity, independent of batch order."""
 
@@ -91,10 +74,12 @@ class RequestTrees:
         self._tokens[req_id] = tuple(token_ids) if token_ids is not None else None
 
     def publish_device(self, slot, req_id, layout):
+        # Capture writes the next proposal into the same buffer. Each request
+        # owns one immutable copy until its verification views are released.
+        owned = type(layout)(layout.metadata.clone())
         self.remove(slot)
         self._slots[slot] = req_id
-        self._trees[req_id] = layout
-        self._tokens[req_id] = layout.tokens
+        self._trees[req_id] = owned
 
     def remove(self, slot):
         req_id = self._slots.pop(slot, None)
@@ -113,9 +98,6 @@ class RequestTrees:
         """Bind immutable topology/tokens before the next proposal overwrites them."""
         layout = self.get(req_id, count)
         if getattr(layout, "device_tree", False):
-            # Proposal capture buffers are reused; bind an immutable device copy
-            # before the next proposal can overwrite the topology.
-            layout = type(layout)(layout.metadata.clone())
             return layout, layout.tokens
         tokens = self._tokens.get(req_id)
         return layout, tokens[:count] if tokens is not None and count else None

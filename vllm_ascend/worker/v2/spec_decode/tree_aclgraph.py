@@ -21,8 +21,9 @@ class TreeAclGraphManager(ModelAclGraphManager):
             shapes = []
             if per_request is not None:
                 shapes = [(bs, bs * per_request) for bs in range(self.max_num_reqs, 0, -1)]
-            elif budget == 32 and self.max_num_reqs == 4 and self.decode_query_len >= 8:
-                shapes = [(4, 32)]
+                shapes.extend(options.get("shared_tree_extra_graph_shapes") or ())
+            elif budget is not None and budget > self.max_num_reqs:
+                shapes = [(self.max_num_reqs, budget)]
             self.shared_decode_descs = {
                 (bs, total): BatchExecutionDescriptor(
                     CUDAGraphMode.FULL, total, bs, max_query_len=min(self.decode_query_len, total - bs + 1)
