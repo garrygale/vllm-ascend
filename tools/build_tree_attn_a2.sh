@@ -3,6 +3,9 @@ set -euo pipefail
 : "${CATLASS_ROOT:?Set CATLASS_ROOT to the Catlass checkout}"
 : "${ASCEND_HOME_PATH:?Source the CANN environment first}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -n "${TREE_ATTN_ROOT:-}" ]]; then
+    exec bash "$TREE_ATTN_ROOT/scripts/build_vllm_bridge.sh"
+fi
 DEST="$CATLASS_ROOT/examples/tree_attn_a2_bridge"
 mkdir -p "$DEST"
 cp "$ROOT"/csrc/tree_attn_a2/* "$DEST/"
